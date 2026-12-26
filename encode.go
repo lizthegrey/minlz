@@ -894,10 +894,13 @@ func (w *dictWork) clear() {
 	}
 }
 
+// dictTab is the size of a hash table, and the number of bytes that it hashes.
+type dictTab struct{ bits, hash uint8 }
+
 // dictClass describes the hash tables of an encoder size class.
 type dictClass struct {
 	// tabs has the bits and the hashed bytes of each table. A class with one table has bits 0 in tabs[1].
-	tabs [2]struct{ bits, hash uint8 }
+	tabs [2]dictTab
 	// kind is the type of the entries: dictU16-dictU64 in typed tables, dictB16 or dictB32 in a byte array,
 	// where the tables follow each other.
 	kind uint8

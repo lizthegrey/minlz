@@ -59,13 +59,18 @@ func minLZDecodeDict(dst, src []byte, d0, offset int, cont []byte, ph *dictPhras
 // low 32 bits, the number of raw bits in bits 32-39 and the base offset in the top 24 bits.
 // Symbol 0 decodes to offset 0 with no raw bits: the batched loops give it to repeats,
 // which keep the last offset. The other loops ignore the symbol of a repeat.
-var simdOffTabNEON = func() (t [256]uint64) {
-	for s, v := range simdOffTab[1:] {
-		nb := uint64(v >> 24)
-		t[s+1] = 1<<nb - 1 | nb<<32 | uint64(v&0xffffff)<<40
+var simdOffTabNEON [256]uint64
+
+// The init function in decode-simd.go, which fills simdOffTab, runs first: Go runs those of a
+// package in the order of the file names.
+func init() {
+	for s, v := range simdOffTab {
+		if s > 0 {
+			nb := uint64(v >> 24)
+			simdOffTabNEON[s] = 1<<nb - 1 | nb<<32 | uint64(v&0xffffff)<<40
+		}
 	}
-	return t
-}()
+}
 
 // simdBatchNEON selects the batched operation loops, which expand the literal lengths and
 // offset symbols of 8 operations at a time. They read up to 7 tokens past n, and 8 bytes past

@@ -44,9 +44,12 @@ var simdTablesBuilt = struct {
 	layouts   [len(simdLayouts)]simdLayout
 	offTab    [len(simdOffTab)]uint32
 	codeBytes [len(simdCodeBytes)]int
-}{simdLayouts, simdOffTab, simdCodeBytes}
+}{layouts: simdLayouts, codeBytes: simdCodeBytes}
 
-func init() { reference.CheckTables = simdTablesChanged }
+func init() {
+	simdTablesBuilt.offTab = simdOffTab
+	reference.CheckTables = simdTablesChanged
+}
 
 // simdTablesChanged returns an error naming the shared tables that no longer hold what they were built with.
 // The encoders and decoders then agree on blocks that the reference rejects.

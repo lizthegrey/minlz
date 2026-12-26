@@ -70,20 +70,21 @@ var simdCodeBytes = [...]int{simdTok: 68, simdLL: 17, simdOffc: 88, simdEsc: 128
 
 // simdOffTab holds the base offset of each offset symbol, and the number of raw bits in the top byte.
 // Symbol 0 and symbols above 175 decode as offset 1.
-var simdOffTab = func() (t [256]uint32) {
-	for s := range t {
+var simdOffTab [256]uint32
+
+func init() {
+	for s := range simdOffTab {
 		switch {
 		case s == 0 || s > 175:
-			t[s] = 1
+			simdOffTab[s] = 1
 		case s < 16:
-			t[s] = uint32(s)
+			simdOffTab[s] = uint32(s)
 		default:
 			b, m := (s+16)>>3, (s+16)&7
-			t[s] = uint32(8+m)<<(b-3) | uint32(b-3)<<24
+			simdOffTab[s] = uint32(8+m)<<(b-3) | uint32(b-3)<<24
 		}
 	}
-	return t
-}()
+}
 
 // simdLayout is a class layout. Values outside the stream's range have class 0xff.
 type simdLayout struct {
@@ -938,6 +939,9 @@ var simdEntTab = func() (tab [256]uint64) {
 	return tab
 }()
 
+// simdOffBits is the number of raw bits of offset symbol s.
+func simdOffBits(s byte) int { return int(simdOffTab[s] >> 24) }
+
 // run executes the operations of c, which output out bytes.
 func (c *simdChunk) run(dst, lits []byte, out int, st *[4]int) {
 	if c.counted == 15 {
@@ -991,7 +995,7 @@ func (c *simdChunk) head(d, k int) (n int, cur [4]int) {
 			gi++
 		}
 		if t&1 == 0 {
-			pos += int(simdOffTab[c.offc[oi]] >> 24)
+			pos += simdOffBits(c.offc[oi])
 			oi++
 		}
 		d += ml
@@ -1023,7 +1027,7 @@ func (c *simdChunk) split(end, limit int) (k int, cur [4]int) {
 		}
 		if t&1 == 0 {
 			oi--
-			pos -= int(simdOffTab[c.offc[oi]] >> 24)
+			pos -= simdOffBits(c.offc[oi])
 		}
 		end -= n
 	}
@@ -1404,8 +1408,10 @@ func (c *simdChunk) runEnt(dst, cont, lits []byte, book *dictPhrases, out, nEnt 
 	if k < n && st[3] == 0 {
 		if nEnt == 0 {
 			// The output of each operation is known, so the loops run all but the last few.
-			if kk, curk := c.split(chunkEnd, end); kk > k && simdEntAsm(dst, cont, lits, c, book, k, kk, cur, simdUnlimited, st) == kk {
-				asm, k, cur = kk-k, kk, curk
+			if kk, curk := c.split(chunkEnd, end); kk > k {
+				if ran := simdEntAsm(dst, cont, lits, c, book, k, kk, cur, simdUnlimited, st); ran == kk {
+					asm, k, cur = kk-k, kk, curk
+				}
 			}
 		} else {
 			// Entries add up to 64 bytes each.
