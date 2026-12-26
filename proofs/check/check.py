@@ -108,6 +108,7 @@ for p,_,fs in os.walk('Minlz'):
     for f in fs:
         if f.endswith('.lean') and re.search(r'\b(sorry|admit|native_decide|axiom|unsafe|implemented_by|extern|skipKernelTC)\b',open(os.path.join(p,f)).read()): die('not allowed in a proof:',os.path.join(p,f))
 r=subprocess.run(['lake','build','Minlz','VerifiedGarbage.TCB.X86_64.Print','VerifiedGarbage.TCB.AArch64.Encode'],capture_output=True,text=True); out=r.stdout+r.stderr
+print('\n'.join(re.findall(r'Built .*',out)))
 if r.returncode:
     # A signal, as when memory runs out, leaves no error to print.
     print('\n'.join(re.findall(r'^error: .*(?:\n(?!\S+ \[|\w+: ).*){0,20}',out,re.M))[:8000] or out[-2000:])
