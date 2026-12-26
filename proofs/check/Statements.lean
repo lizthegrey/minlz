@@ -17,17 +17,24 @@ import Minlz.ARM64.Count
 import Minlz.ARM64.Huffman
 import Minlz.ARM64.HuffmanEncode
 import Minlz.ARM64.Search
+import Minlz.Go.Trusted
+import Minlz.Go.Table
+import Minlz.Go.Book
+import Minlz.Go.Dict.Setup
+import Minlz.Go.Simd.Ops
+import Minlz.Go.Simd.EntCalls
 /-! What check.py's proofs prove, in full. Lean compares each statement here with what the theorem states, so that neither can change without the other. The
 definitions in them are under "What to trust" in README.md: a change to one of those changes what is proved, and this file does not show it. It follows
 check/Statements.lean of lz4's proofs (pierrec/lz4#371). -/
 
-/-- Fails unless the theorem states what follows the colon, and rests only on Lean's three standard axioms. It asks Lean's environment, because a proof could
-print anything. -/
-syntax "proved " ident " : " term : command
+/-- Fails unless the theorem states what follows the colon, and rests only on Lean's three standard axioms and those after `given`. It asks Lean's
+environment, because a proof could print anything. -/
+syntax "proved " ident " : " term (" given " ident,+)? : command
 open Lean Elab Command Term Meta in
 elab_rules : command
-  | `(proved $t : $s) => liftTermElabM do
+  | `(proved $t : $s $[given $ts,*]?) => liftTermElabM do
     let t ← realizeGlobalConstNoOverload t
+    let ts ← (ts.elim #[] (·.getElems)).mapM (realizeGlobalConstNoOverload ·)
     let s ← elabType s
     synthesizeSyntheticMVarsNoPostponing
     let .thmInfo c ← getConstInfo t | throwError "{t} is not a theorem"
@@ -35,8 +42,8 @@ elab_rules : command
     if s.hasMVar then throwError "{t}: the statement here leaves something open: {s}"
     unless ← isDefEq s c.type do throwError "{t} states something else: {c.type}"
     for a in ← collectAxioms t do
-      unless #[``propext, ``Classical.choice, ``Quot.sound].contains a do throwError "{t} rests on {a}"
-    IO.println s!"proved: {t}"
+      unless (#[``propext, ``Classical.choice, ``Quot.sound] ++ ts).contains a do throwError "{t} rests on {a}"
+    IO.println s!"proved: {t}{if ts.isEmpty then "" else ", given "}{", ".intercalate (ts.toList.map toString)}"
 
 /-! ## AMD64 -/
 namespace Minlz.AMD64
@@ -306,3 +313,76 @@ proved packBitsNEON_vg : ∀ (v : cpu.State) (dst src : Addr) (n : Nat) (c c' : 
     (packBits 128 dst src n c c').Done cpu (packBitsLay) NEON.code .entry v
 end
 end Minlz.ARM64
+
+/-! ## The Go code
+
+The contracts of these functions are in the comments that start with `//lean:`, and contract_lean.go has the words in them. -/
+
+/-! ### What it and the assembly assume of each other -/
+section
+open minlz VG Go2Lean Std.WP
+proved packBits.contract : packBits.IsAsm → packBits.spec
+proved phrases.book : ∀ {mem : Mem} {d b : Addr} {buf : Go2Lean.Slice UInt8} {dir : Go2Lean.Slice UInt32} {count : Int64}, phrases buf (some dir) count →
+  (∀ e, e < 65536 → mem.readW (d + BitVec.ofNat 64 (4 * e)) 32 = (dir.data[e]!).toBitVec) → (∀ i, i < buf.data.size → mem (b + BitVec.ofNat 64 i) = (buf.data[i]!).toBitVec) →
+  Minlz.Phrases mem (entry buf dir) d b buf.data.size ∧ (entry buf dir 65535).length = 0
+/- The counts in the contracts of the Go code for SIMD blocks are the positions that the specification has for the operations of a chunk. -/
+proved words : ∀ {d : simdChunk} {lits : Nat → Minlz.Block.Byte} {b : Minlz.Simd.Ent.Book}, minlz.counted (some d) → valid (some d) → (∀ e, (b e).length ≤ 64) → ∀ last i : Nat, i ≤ d.tok.data.size →
+  let p := Minlz.Simd.Ent.go b (d.chunk lits) 0 i ⟨0, 0, 0, 0, 0, last, 0⟩; let k := Int64.ofNat i
+  p.ll = litsTo (some d) k ∧ p.sym = offsTo (some d) k ∧ p.esc = escsTo (some d) k ∧ p.bit = bitsTo (some d) k ∧ p.lit = readTo (some d) k ∧
+    lenTo (some d) k ≤ p.len ∧ p.len ≤ lenTo (some d) k + 64 * entsTo (some d) k
+/- What the Go code assumes of the functions that call the loops for SIMD blocks, for a chunk and buffers of sizes that Go can have in memory (`Fits`, and the bounds here). Each `IsAsm` is trusted: a call in Go is a run of the assembly. -/
+proved simdCountTok.contract : ∀ {d : simdChunk}, simdCountTok.IsAsm → Fits d →
+    ⦃ some d ≠ none ⦄ simdCountTok (some d) ⦃ fun c => ranTok c (some d) ⦄
+proved simdCountLL.contract : ∀ {d : simdChunk}, simdCountLL.IsAsm → Fits d →
+    ⦃ some d ≠ none ⦄ simdCountLL (some d) ⦃ fun c => ranLL c (some d) ⦄
+proved simdCountOffc.contract : ∀ {d : simdChunk}, simdCountOffc.IsAsm → Fits d →
+    ⦃ some d ≠ none ⦄ simdCountOffc (some d) ⦃ fun c => ranOffc c (some d) ⦄
+proved simdCountEsc.contract : ∀ {d : simdChunk}, simdCountEsc.IsAsm → Fits d →
+    ⦃ some d ≠ none ⦄ simdCountEsc (some d) ⦃ fun c => ranEsc c (some d) ⦄
+proved simdRunChunk.contract : ∀ {d : simdChunk}, simdRunChunk.IsAsm → ∀ {dst lits : Slice UInt8} {k0 : Int64} {s : Slice Int64}, Fits d → dst.data.size ≤ 2 ^ 40 → lits.data.size ≤ 2 ^ 41 →
+    ⦃ (lastOk (some s) ∧ counted (some d) ∧ valid (some d) ∧ plain (some d) ∧ padded (some d)) ∧ (0 ≤ k0.toInt ∧ k0.toInt ≤ d.tok.data.size) ∧ (d.counted.toInt = 15 → tallied (some d)) ∧
+      (d.delta = true ∧ (s.data[0]!).toInt = 0 → (dst.data[0]!).toNat = 0) ∧ 0 < dst.data.size ∧ 0 ≤ (s.data[1]!).toInt ∧ (s.data[1]!).toInt ≤ lits.data.size ⦄
+    simdRunChunk dst lits (some d) k0 (some s)
+    ⦃ fun (r, dst', c', st') => (dst'.data.size = dst.data.size ∧ lastOk st' ∧ recut c' (some d)) ∧ (r.toInt = -1 ∧ moved st' (some s) c' 0 0 ∨
+      (k0.toInt ≤ r.toInt ∧ r.toInt ≤ d.tok.data.size ∧ ((st'.getD default).data[0]!).toInt ≤ dst.data.size ∧ moved st' (some s) c' k0 r) ∧ (r.toInt = d.tok.data.size ∨ «at» c' r (c'.getD default).cut)) ⦄
+proved simdExec.contract : ∀ {d : simdChunk}, simdExec.IsAsm → ∀ {dst lits : Slice UInt8} {n : Int64} {s : Slice Int64}, Fits d → dst.data.size ≤ 2 ^ 40 → lits.data.size ≤ 2 ^ 41 →
+    ⦃ fun _ => (lastOk (some s) ∧ counted (some d) ∧ valid (some d) ∧ plain (some d) ∧ padded (some d)) ∧ (¬ d.flat = true ∧ 0 < n.toInt ∧ n.toInt ≤ d.tok.data.size) ∧
+      (0 ≤ (s.data[0]!).toInt ∧ (s.data[0]!).toInt + lenTo (some d) n + 64 ≤ dst.data.size) ∧ (0 ≤ (s.data[1]!).toInt ∧ (s.data[1]!).toInt + readTo (some d) n + 64 ≤ lits.data.size) ∧
+      ((s.data[0]!).toInt = 0 → (dst.data[0]!).toNat = 0 ∧ litsTo (some d) 1 = 1) ⦄
+    simdExec dst lits (some d) n (some s)
+    ⦃ fun (dst', lits', c', st') _ => (dst'.data.size = dst.data.size ∧ «same» lits' lits ∧ kept c' (some d) ∧ lastOk st') ∧ moved st' (some s) c' 0 n ⦄
+proved simdExecFlat.contract : ∀ {d : simdChunk}, simdExecFlat.IsAsm → ∀ {dst lits : Slice UInt8} {k0 k : Int64} {cur s : Slice Int64}, Fits d → dst.data.size ≤ 2 ^ 40 → lits.data.size ≤ 2 ^ 41 →
+    ⦃ fun _ => (lastOk (some s) ∧ counted (some d) ∧ valid (some d) ∧ plain (some d) ∧ padded (some d)) ∧ (d.flat = true ∧ 0 ≤ k0.toInt ∧ k0.toInt < k.toInt ∧ k.toInt ≤ d.tok.data.size) ∧ «at» (some d) k0 cur ∧
+      (32 ≤ (s.data[0]!).toInt ∧ (s.data[0]!).toInt + lenTo (some d) k - lenTo (some d) k0 + 64 ≤ dst.data.size) ∧
+      (0 ≤ (s.data[1]!).toInt ∧ (s.data[1]!).toInt + readTo (some d) k - readTo (some d) k0 + 64 ≤ lits.data.size) ⦄
+    simdExecFlat dst lits (some d) k0 k cur (some s)
+    ⦃ fun (dst', lits', c', st') _ => (dst'.data.size = dst.data.size ∧ «same» lits' lits ∧ kept c' (some d) ∧ lastOk st') ∧ moved st' (some s) c' k0 k ⦄
+proved simdEntAsm.contract : ∀ {d : simdChunk} {book : Option dictPhrases}, simdEntAsm.IsAsm → ∀ {dst cont lits : Slice UInt8} {k n : Int64} {cur : Slice Int64} {«end» : Int64} {s : Slice Int64}, Fits d → dst.data.size ≤ 2 ^ 40 → cont.data.size ≤ 2 ^ 40 → lits.data.size ≤ 2 ^ 41 →
+    ⦃ fun _ => (lastOk (some s) ∧ counted (some d) ∧ valid (some d) ∧ padded (some d) ∧ booked book (some d)) ∧ (0 ≤ k.toInt ∧ k.toInt ≤ n.toInt ∧ n.toInt ≤ d.tok.data.size) ∧ «at» (some d) k cur ∧
+      (0 < (s.data[0]!).toInt ∧ (d.flat = true → 32 ≤ (s.data[0]!).toInt) ∧ cont.data.size ≤ (s.data[0]!).toInt ∧ (s.data[0]!).toInt ≤ (cont.data.size : Int) + dst.data.size) ∧
+      (0 ≤ (s.data[1]!).toInt ∧ (s.data[1]!).toInt + readTo (some d) n - readTo (some d) k + 64 ≤ lits.data.size) ∧
+      ((s.data[3]!).toInt = 0 ∧ 64 ≤ dst.data.size ∧ 0 ≤ «end».toInt ∧ («end».toInt ≤ (cont.data.size : Int) + dst.data.size ∨ «end».toInt = 4611686018427387904 ∧ within (some d) (some s) k n cont dst)) ⦄
+    simdEntAsm dst cont lits (some d) book k n cur «end» (some s)
+    ⦃ fun (r, dst', cont', lits', c', book', st') _ => (dst'.data.size = dst.data.size ∧ «same» cont' cont ∧ «same» lits' lits ∧ kept c' (some d) ∧ keptBook book' book ∧ k.toInt ≤ r.toInt ∧ r.toInt ≤ n.toInt) ∧ four st' ∧
+      (((st'.getD default).data[3]!).toInt = 0 → lastOk st' ∧ movedEnt st' (some s) c' k r ∧ ((st'.getD default).data[0]!).toInt ≤ (cont'.data.size : Int) + dst'.data.size ∧
+        («end».toInt = 4611686018427387904 → r.toInt = n.toInt ∨ r.toInt = k.toInt ∧ movedEnt st' (some s) c' k k)) ⦄
+end
+
+/-! ### What it does -/
+section
+open minlz
+proved SearchTableConfig.buildThroughBytes.correct : SearchTableConfig.buildThroughBytes.spec given load64.trusted, store8.trusted, packBits.trusted
+proved autoTableSize.correct : autoTableSize.spec
+proved dictPhraseDir.correct : dictPhraseDir.spec
+proved newPhraseSlots.correct : newPhraseSlots.spec given load64.trusted
+proved dictClass.insertBytes.correct : dictClass.insertBytes.spec given load64.trusted
+proved dictClass.masterBytes.correct : dictClass.masterBytes.spec given load64.trusted
+proved dictClass.prepareBytes.correct : dictClass.prepareBytes.spec given load64.trusted
+proved dictBBits.correct : dictBBits.spec
+proved dictBTable.correct : dictBTable.spec given load64.trusted
+proved simdChunk.runChecked.correct : simdChunk.runChecked.spec given simdExecExact.trusted, simdRunChunk.trusted
+proved simdChunk.run.correct : simdChunk.run.spec given simdExec.trusted, simdExecFlat.trusted, simdExecExact.trusted, simdRunChunk.trusted
+proved simdChunk.runEnt.correct : simdChunk.runEnt.spec given simdLLStats.trusted, simdOffStats.trusted, simdEntStats.trusted, simdExecEnt.trusted, simdEntAsm.trusted
+proved opsCopy.correct : opsCopy.spec given simdCounts.trusted, streamCopy.trusted, recCopy.trusted, rvarintCopy.trusted, uvarintCopy.trusted, rawCopy.trusted, fillCopy.trusted, chunkLitsCopy.trusted, load64.trusted, simdTokStats.trusted, simdCountTok.trusted, simdCountLL.trusted, simdCountOffc.trusted, simdCountEsc.trusted,
+  simdExec.trusted, simdExecFlat.trusted, simdExecExact.trusted, simdRunChunk.trusted, simdLLStats.trusted, simdOffStats.trusted, simdEntStats.trusted, simdExecEnt.trusted, simdEntAsm.trusted
+end

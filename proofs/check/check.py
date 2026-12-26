@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Checks that MinLZ's block assembly is what the proofs in this directory are about, and that the proofs hold.
 
-  0. Fetches Verified Garbage's instruction models, at the commit VG, into .lake/verified-garbage.
-  1. Writes the listings, the files *Code.lean, from the assembly. Git does not keep them.
+  0. Fetches Verified Garbage's instruction models and go2lean, at the commits that REPOS names, into .lake.
+  1. Writes the listings, the files *Code.lean, from the assembly, and has go2lean write a model in Lean of the Go code into
+     .lake/model. Git keeps neither.
   2. Every assembly function in the module is proved, or named in check/unproved.txt.
-  3. The theorems state what Statements.lean has in full. Lean accepts every proof, from Lean's three standard axioms alone,
-     and so does leanchecker, which gives each one to Lean's kernel again.
+  3. The theorems state what Statements.lean has in full. Lean accepts every proof, from Lean's three standard axioms and,
+     for Go code, the contracts of the functions marked //lean:trusted that it names, and so does leanchecker, which gives each one to Lean's kernel again.
   4. The proved listings are, instruction by instruction, the machine code that Go links.
   5. The tables that the code reads hold what the theorems assume.
 
@@ -14,24 +15,27 @@ Needs git, lake, go, and GNU binutils for x86-64 and for aarch64-linux-gnu. It f
 import concurrent.futures,json,os,re,shutil,subprocess,sys,tempfile
 sys.dont_write_bytecode=True
 D=os.path.dirname(os.path.abspath(__file__)); os.chdir(os.path.dirname(D)); sys.path.insert(0,D)
-import match
+import gocopy, match, pins
 def die(*a): print('FAIL:',*a); sys.exit(1)
 
-# Git names a commit by a hash of its files, so this fixes what the models say.
-VG='d18c1070fe73d2106cdf6316e5c309b1740e17ac'
-def git(*a): return subprocess.run(['git','-C','.lake/verified-garbage',*a],check=True,capture_output=True,text=True).stdout.strip()
-def have():
-    try: return git('rev-parse','--show-prefix','HEAD').split()==[VG] and not git('status','--porcelain')
-    except (OSError,subprocess.CalledProcessError): return False
-if not have():
-    shutil.rmtree('.lake/verified-garbage',ignore_errors=True); os.makedirs('.lake/verified-garbage')
-    try:
-        git('init','-q'); git('remote','add','origin','https://github.com/pyca/verified-garbage')
-        git('sparse-checkout','set','--no-cone','/lean/VerifiedGarbage/TCB/','/LICENSE*')
-        git('fetch','-q','--depth=1','--filter=blob:none','origin',VG); git('-c','advice.detachedHead=false','checkout','-q',VG)
-    except subprocess.CalledProcessError as e: die('cannot fetch Verified Garbage:',e.stderr.strip())
-    if not have(): die('.lake/verified-garbage is not Verified Garbage at',VG)
-print('models: Verified Garbage at',VG[:12])
+# The files that it uses of each repository. Git names a commit by a hash of its files, so this fixes what they say.
+REPOS={'verified-garbage':('https://github.com/pyca/verified-garbage','d18c1070fe73d2106cdf6316e5c309b1740e17ac',['/lean/VerifiedGarbage/TCB/','/LICENSE*']),
+  'go2lean':('https://github.com/lizthegrey/go2lean','bbbc352f64188a1e7ae8ea4a73d3a30657677cd8',['/lean/','/cmd/','/internal/','/std/','/go.*','/.gitignore','/LICENSE*'])}
+for name,(url,commit,files) in REPOS.items():
+    repo='.lake/'+name
+    def git(*a): return subprocess.run(['git','-C',repo,*a],check=True,capture_output=True,text=True).stdout.strip()
+    def have():
+        try: return git('rev-parse','--show-prefix','HEAD').split()==[commit] and not git('status','--porcelain')
+        except (OSError,subprocess.CalledProcessError): return False
+    if not have():
+        os.makedirs(repo,exist_ok=True)
+        try:
+            # This leaves what Lean has built, and Lake builds again only what is out of date.
+            git('init','-q'); git('config','remote.origin.url',url); git('sparse-checkout','set','--no-cone',*files)
+            git('fetch','-q','--depth=1','--filter=blob:none','origin',commit); git('-c','advice.detachedHead=false','checkout','-q','-f',commit); git('clean','-qfd')
+        except subprocess.CalledProcessError as e: die('cannot fetch',name+':',e.stderr.strip())
+        if not have(): die(repo,'is not',name,'at',commit)
+    print('fetched:',name,'at',commit[:12])
 
 # Each listing, and what writes it from which files.
 AMD,ARM='../asm_amd64.s','../asm_arm64.s'
@@ -55,6 +59,77 @@ for out,gen,*a in LISTINGS:
     os.makedirs(os.path.dirname(out),exist_ok=True)
     open(out,'w').write(r.stdout); print('wrote',out,'from',*src)
 print('listings: up to date with the assembly')
+
+# buildSearchTable has the statements that call packBits in it, because a call would make it slower. The function in contract_lean.go that go2lean reads has them again:
+# they must be the same, but for the //lean: lines, and must be all that calls packBits.
+def go_func(f,name):
+    m=re.findall(rf'^func (?:\([^()]*\) )?{name}\(.*?^\}}\n',open(f).read(),re.M|re.S)
+    if len(m)!=1: die('no function',name,'in',f)
+    return m[0]
+here,copy=go_func('../search_index.go','buildSearchTable'),go_func('../contract_lean.go','buildThroughBytes')
+copy=re.sub(r'^\s*//lean:.*\n','',copy,flags=re.M).split('\n',1)[1].removesuffix('}\n')
+first='\tnPositions := len(blockData)\n'; body=re.sub(r'^(?=.)','\t',copy.removeprefix(first),flags=re.M)
+if not copy.startswith(first) or here.count(first)!=1 or len(re.findall(r'\bnPositions\b[^\n(]*=|&nPositions\b',here))!=1 or here.count(body)!=1: die('buildThroughBytes in contract_lean.go is not what buildSearchTable does')
+calls=[f for p,ds,fs in os.walk('..') if not p.startswith('../proofs') for f in fs if f.endswith('.go') and not f.endswith('_test.go') and re.search(r'(?<!func )\bpackBits\(',open(os.path.join(p,f)).read())]
+if sorted(calls)!=['contract_lean.go','search_index.go'] or len(re.findall(r'\bpackBits\(',here))!=1 or len(re.findall(r'\bpackBits\(',open('../search_index.go').read()))!=1: die('something else calls packBits:',*calls)
+
+# opsCopy and the functions after it in contract_lean.go are made from (*simdDecoder).ops, and insertBytes and those after it from functions in encode.go: see gocopy.py.
+try: made=gocopy.copies(go_func('../decode-simd.go','ops'))|gocopy.tables(lambda name: go_func('../encode.go',name))
+except ValueError as e: die('gocopy.py:',e)
+for name,text in made.items():
+    if re.sub(r'^\s*//lean:.*\n','',go_func('../contract_lean.go',name),flags=re.M)!=text: die(name,'in contract_lean.go is not what gocopy.py makes from the code that Go runs')
+# What the copies stand for or leave out, and what has a contract but no proof, can only be checked by reading it. See pins.py.
+try: moved=pins.changed(pins.pins('..'),open('check/pins.txt').read())
+except ValueError as e: die('pins.py:',e)
+if moved: die('Go code that no proof is about has changed. Read these for what check/pins.py says, then write check/pins.txt again:',', '.join(moved))
+# go2lean reads decode-simd-run_lean.go in place of the files with the tag !lean. Its functions must have the parameters and results of those that they stand for.
+# If other code calls anything else in these files, go2lean stops, because it does not find it.
+def head(f,name): return go_func(f,name).split('\n',1)[0].split(' {',1)[0].rstrip()
+apart=[f for f in sorted(os.listdir('..')) if f.endswith('.go') and re.search(r'^//go:build .*!lean\b',open('../'+f).read(),re.M)]
+if apart!=['decode-simd-ent.go','decode-simd-run_amd64.go','decode-simd-run_arm64.go']: die('files that go2lean does not read:',*apart)
+for name in re.findall(r'^func (\w+)',open('../decode-simd-run_lean.go').read(),re.M):
+    real=[f for f in apart if re.search(rf'^func {name}\(',open('../'+f).read(),re.M)]
+    if real not in(apart[:1],apart[1:]): die(name,'in decode-simd-run_lean.go stands for what is in',*real)
+    for f in real:
+        if head('../'+f,name)!=head('../decode-simd-run_lean.go',name): die(name,'in decode-simd-run_lean.go has other parameters or results than in',f)
+
+# The models of the Go code, and of the packages that it uses. That of amd64 is the one that the proofs about assembly use. The files that Go builds for arm64 are
+# others, so its model is a Lake package of its own, in which Lean checks the proofs about Go code again.
+MODELS=['minlz_gen.lean','internal/pivco/pivco_gen.lean','internal/pivco/kernel/kernel_gen.lean','internal/race/race_gen.lean']
+with tempfile.TemporaryDirectory() as T:
+    subprocess.run(['go','build','-o',T+'/go2lean','./cmd/go2lean'],cwd='.lake/go2lean',check=True)
+    models={}
+    for arch in('amd64','arm64'):
+        # A copy, because go2lean writes its other files into the module.
+        shutil.copytree('..',f'{T}/{arch}',ignore=lambda d,fs:[f for f in fs if f in('testdata','_gen','proofs','.lake') or f.startswith('.') or f.endswith('_test.go')])
+        open(f'{T}/{arch}/lakefile.toml','w').write('[[lean_lib]]\nroots = [\n]\n')
+        r=subprocess.run([T+'/go2lean','gen','.'],cwd=f'{T}/{arch}',env=dict(os.environ,GOOS='linux',GOARCH=arch,CGO_ENABLED='0',GOFLAGS='-tags=lean'),capture_output=True,text=True)
+        if r.returncode: die('go2lean:',(r.stdout+r.stderr)[-4000:])
+        models[arch]=[open(f'{T}/{arch}/{m}').read() for m in MODELS]
+for arch,to in dict(amd64='.lake/model/',arm64='.lake/arm64/').items():
+    for m,x in zip(MODELS,models[arch]): os.makedirs(os.path.dirname(to+m),exist_ok=True); open(to+m,'w').write(x)
+GO=['Minlz.Go.'+m for m in('Table','Book',*('Dict.'+x for x in('Tables','Prepare','Setup')),*('Simd.'+x for x in('Ints','OffBase','Off','Counts','Head','Split','Moves','Checked','Run','Ents','Advance','RunEnt','Ready','Parts','Runs','Chunk','Ops')))]
+# The theorems in Statements.lean about Go code: what it and the assembly assume of each other, and what it does.
+GO_ASM=['packBits.contract','phrases.book','words',*(f+'.contract' for f in('simdCountTok','simdCountLL','simdCountOffc','simdCountEsc','simdRunChunk','simdExec','simdExecFlat','simdEntAsm'))]; GO_DOES=[f+'.correct' for f in('SearchTableConfig.buildThroughBytes','autoTableSize','dictPhraseDir','newPhraseSlots',
+  *('dictClass.'+x for x in('insertBytes','masterBytes','prepareBytes')),'dictBBits','dictBTable',*('simdChunk.'+x for x in('run','runChecked','runEnt')),'opsCopy')]
+roots=[m[:-5].replace('/','.') for m in MODELS]
+shutil.copy('lean-toolchain','.lake/arm64/lean-toolchain')
+open('.lake/arm64/lakefile.toml','w').write(f'''name = "arm64"
+defaultTargets = ["Minlz"]
+[[require]]
+name = "go2lean"
+path = "../go2lean/lean"
+[[lean_lib]]
+name = "Model"
+roots = {json.dumps(roots)}
+leanOptions = {{ autoImplicit = false, experimental.vcgen = true, experimental.intrinsic = true }}
+[[lean_lib]]
+name = "Minlz"
+srcDir = "../.."
+roots = {json.dumps(GO)}
+leanOptions = {{ Elab.async = false }}
+''')
+print('models: up to date with the Go code')
 
 # The proved functions, by the theorem or theorems in Statements.lean that are about them, with the size of the frame that Go adds.
 def names(l,*ends): return [f'encode{x}Block{y}' for x in l for y in ends]
@@ -100,13 +175,19 @@ if (proved|others)-asm: die('assembly that is not in the module any more:',some(
 print(f'functions: {len(proved)} of {len(asm)} in assembly are proved, and check/unproved.txt names the rest')
 # The four loops without a proof run only if this variable is false.
 def bare(t): return re.sub(r'"(?:\\.|[^"\\\n])*"|`[^`]*`|\'(?:\\.|[^\'\\\n])+\'|//[^\n]*|/\*.*?\*/',lambda m:' ' if m[0][0]=='/' else '""',t,flags=re.S)   # without comments and strings
-def writes(t): return [t[t.rfind('\n',0,m.start())+1:(t+'\n').index('\n',m.end())].strip() for m in re.finditer(r'\bsimdBatchNEON\b(?:,\s*\n|[^=\n])*(?<![=!<>])=(?!=)|(?<!&)&\s*simdBatchNEON\b',t)]
-sets=[l for f in sorted(os.listdir('..')) if f.endswith('.go') and not f.endswith('_test.go') for l in writes(bare(open('../'+f).read()))]
-if sets!=['var simdBatchNEON = true']: die('simdBatchNEON has to be true, or loops without a proof run:',sets)
+def writes(v):
+    """The lines that set the variable, or take its address."""
+    code=[bare(open('../'+f).read()) for f in sorted(os.listdir('..')) if f.endswith('.go') and not f.endswith('_test.go')]
+    return [t[t.rfind('\n',0,m.start())+1:(t+'\n').index('\n',m.end())].strip() for t in code for m in re.finditer(rf'\b{v}\b(?:,\s*\n|[^=\n])*(?<![=!<>])=(?!=)|(?<!&)&\s*{v}\b',t)]
+if (sets:=writes('simdBatchNEON'))!=['var simdBatchNEON = true']: die('simdBatchNEON has to be true, or loops without a proof run:',sets)
+# With the default, dictSetupFor gives the levels that use assembly only setups A and B, so none of them gets a table that restore has to put back. pins.txt has the text of dictSetupFor.
+if (sets:=writes('dictSetup'))!=['var dictSetup = dictSetupDefault']: die('only tests may set dictSetup, or restore, which is not proved, decides what is in the tables of the assembly:',sets)
 
 for p,_,fs in os.walk('Minlz'):
     for f in fs:
         if f.endswith('.lean') and re.search(r'\b(sorry|admit|native_decide|axiom|unsafe|implemented_by|extern|skipKernelTC)\b',open(os.path.join(p,f)).read()): die('not allowed in a proof:',os.path.join(p,f))
+# Lake writes it, and it pins nothing here. Lake refuses one from before the proofs required go2lean.
+if os.path.exists('lake-manifest.json'): os.remove('lake-manifest.json')
 r=subprocess.run(['lake','build','Minlz','VerifiedGarbage.TCB.X86_64.Print','VerifiedGarbage.TCB.AArch64.Encode'],capture_output=True,text=True); out=r.stdout+r.stderr
 if r.returncode:
     # A signal, as when memory runs out, leaves no error to print.
@@ -116,27 +197,41 @@ if r.returncode:
 if gap:=re.search(r'.*declaration uses .?sorry.*',out): die('a proof has a gap:',gap.group())
 r=subprocess.run(['lake','env','lean','check/Statements.lean'],capture_output=True,text=True)
 if r.returncode: die('check/Statements.lean:','\n'.join(re.findall(r'^\S+ error.*(?:\n(?!\S+: ).*){0,20}',r.stdout,re.M))[:4000] or (r.stdout+r.stderr)[-4000:])
-stated=re.findall(r'^proved: Minlz\.(\S+)$',r.stdout,re.M); about={f'{a.upper()}.{t}' for a,l in THEOREMS.items() for ts,_,_ in l for t in ts.split()}
+def proofs_of(out): return re.findall(r'^proved: ([^\s,]+)(?:, given .*)?$',out,re.M)
+stated=proofs_of(r.stdout); about={f'Minlz.{a.upper()}.{t}' for a,l in THEOREMS.items() for ts,_,_ in l for t in ts.split()}|{'minlz.'+t for t in GO_ASM+GO_DOES}
 if set(stated)!=about: die('Statements.lean and THEOREMS in check.py have different theorems:',some(set(stated)^about))
 # The axioms of every other theorem in the compiled modules.
 r=subprocess.run(['lake','env','lean','check/Axioms.lean'],capture_output=True,text=True)
 if r.returncode: die('check/Axioms.lean:',(r.stdout+r.stderr)[:4000])
-mods=sorted(os.path.join(p,f)[:-5].replace(os.sep,'.') for p,_,fs in os.walk('Minlz') for f in fs if f.endswith('.lean'))
+mods=sorted(os.path.join(p,f)[:-5].replace(os.sep,'.') for p,_,fs in os.walk('Minlz') for f in fs if f.endswith('.lean'))+roots
 # One process for each, as one for all of them needs several GB of memory.
 with concurrent.futures.ThreadPoolExecutor(min(4,len(os.sched_getaffinity(0)))) as ex:
     for m,r in zip(mods,ex.map(lambda m:subprocess.run(['lake','env','leanchecker',m],capture_output=True,text=True),mods)):
         if r.returncode: ex.shutdown(cancel_futures=True); die('leanchecker:',m,(r.stdout+r.stderr)[-4000:])
 print(f'proofs: the {len(stated)} theorems about these functions state what check/Statements.lean has, Lean accepts them, and leanchecker all {len(mods)} modules')
 
+# The same for the model of arm64: the statements in Statements.lean from "What it does" on, and what comes before the first statement, so that `proved` is the same.
+r=subprocess.run(['lake','build'],cwd='.lake/arm64',capture_output=True,text=True); out=r.stdout+r.stderr
+if r.returncode or 'declaration uses' in out: die('the proofs do not hold for the Go code that arm64 has:',out[-4000:])
+text=open('check/Statements.lean').read(); syntax=text[text.index('/-- Fails unless'):text.index('/-! ## AMD64 -/')]; go_part=text[text.index('/-! ### What it does -/'):]
+open('.lake/arm64/Statements.lean','w').write('import Lean\n'+''.join(f'import {m}\n' for m in GO)+syntax+go_part)
+r=subprocess.run(['lake','env','lean','Statements.lean'],cwd='.lake/arm64',capture_output=True,text=True)
+if r.returncode or set(proofs_of(r.stdout))!={'minlz.'+t for t in GO_DOES}: die('check/Statements.lean, with the Go code that arm64 has:',(r.stdout+r.stderr)[-4000:])
+for m in GO+roots:
+    c=subprocess.run(['lake','env','leanchecker',m],cwd='.lake/arm64',capture_output=True,text=True)
+    if c.returncode: die('leanchecker, for arm64:',m,(c.stdout+c.stderr)[-4000:])
+print(f"Go code: the {len(GO_DOES)} theorems about what it does also hold for the files that arm64 has")
+
 # Some of the tables are Go variables, which Go code fills in when a program starts. A test that is not kept prints them. It takes arm64's
 # from the text of their definitions, so that any machine can run it. Nothing in the module writes to them later: that is not checked.
 def tables(T):
-    neon=re.search(r'^var simdOffTabNEON = (func\(\) .*?^\}\(\))$',open('../decode_arm64.go').read(),re.M|re.S)
-    if not neon: die('no simdOffTabNEON in decode_arm64.go')
+    # A variable with the same name takes the place of simdOffTabNEON in the function that fills it.
+    arm=open('../decode_arm64.go').read(); neon=re.findall(r'^func init\(\) \{\n(.*?)^\}$',arm,re.M|re.S)
+    if len(neon)!=1 or len(re.findall(r'^var simdOffTabNEON \[256\]uint64$',arm,re.M))!=1: die('no simdOffTabNEON in decode_arm64.go, or not one init function')
     huff=open('../internal/pivco/kernel/neon_tables_arm64.go').read(); names={'mergeTab':'mergeTabs','natUnpackTab':'natUnpackTabs','p16A, p16B':'p16Tabs','ctab':'ctabs','natPackTab':'natPackTabs'}
     funcs=[re.search(rf'^func {f}\(\) .*?^\}}$',huff,re.M|re.S) for f in names.values()]
     if None in funcs or any(not re.search(rf'^\t{v} = {f}\(\)$',huff,re.M) for v,f in names.items()): die('no',' or '.join(names),'in neon_tables_arm64.go')
-    open(f'{T}/t.go','w').write('package minlz\nimport ("fmt";"testing")\n'+'\n'.join(m[0] for m in funcs)+'\nfunc TestProofTables(t *testing.T){\nneon := '+neon[1]+'\nfmt.Println("amd64",simdOffTab)\nfmt.Println("arm64",neon)\n'
+    open(f'{T}/t.go','w').write('package minlz\nimport ("fmt";"testing")\n'+'\n'.join(m[0] for m in funcs)+'\nfunc TestProofTables(t *testing.T){\nneon := func() (simdOffTabNEON [256]uint64) {\n'+neon[0]+'return\n}()\nfmt.Println("amd64",simdOffTab)\nfmt.Println("arm64",neon)\n'
         +''.join(f'{{ {v} := {f}(); '+'; '.join(f'fmt.Println("{x}",{x})' for x in v.split(', '))+' }\n' for v,f in names.items())+'}\n')
     json.dump({'Replace':{os.path.abspath('../zz_proof_tables_test.go'):f'{T}/t.go'}},open(f'{T}/o.json','w'))
     out=subprocess.run(['go','test','-count=1','-overlay',f'{T}/o.json','-run','^TestProofTables$','-v','.'],cwd='..',check=True,stdout=subprocess.PIPE,text=True).stdout

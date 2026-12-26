@@ -99,8 +99,8 @@ structure Done (mem mem' : Mem) (P : Addr) (a : Call) (fr : List Region := []) :
   /-- The operations that it ran did what the spec says, or it reports an error, for which there is a reason. -/
   stops : let q := go (a.phr mem) (a.chunk mem) 0 (a.ran mem' P) (a.pos mem)
     Stops (a.phr mem) (a.chunk mem) a.n a.top (a.ran mem' P) (a.pos mem) (a.out mem (a.pos mem).len) (a.out mem' q.len) (mem'.readW (a.st + 24) 64 ≠ 0) ∧
-    /- If it reports no error, `st` has where it stopped. -/
-    (mem'.readW (a.st + 24) 64 = 0 → (mem'.readW a.st 64).toNat = q.len ∧ (mem'.readW (a.st + 8) 64).toNat = q.lit ∧ (mem'.readW (a.st + 16) 64).toNat = q.last)
+    /- If it reports no error, `st` has where it stopped, which is in `dst`. -/
+    (mem'.readW (a.st + 24) 64 = 0 → (mem'.readW a.st 64).toNat = q.len ∧ (mem'.readW (a.st + 8) 64).toNat = q.lit ∧ (mem'.readW (a.st + 16) 64).toNat = q.last ∧ q.len ≤ a.dlen + a.cl)
   /-- Nothing has changed but `dst`, `st`, the arguments from `esc` on, and `fr`. -/
   frame : ∀ x : Addr, ¬ (⟨a.dst, a.dlen⟩ : Region).Contains x 1 → ¬ (⟨a.st, 32⟩ : Region).Contains x 1 → ¬ (⟨P + 48, a.ret - 40⟩ : Region).Contains x 1 →
     (∀ r ∈ fr, ¬ r.Contains x 1) → mem' x = mem x
@@ -315,7 +315,7 @@ theorem Pre.done (p : Pre mem rd wr P a tabs fr low) {K} {m' : Nat → Byte} {k 
       have v2 := (vw_le (W := world mem P a tabs K arr x) (cl := a.cl) (ct := a.ct.toNat) (m := m') (k := 16) (w := 8) (by decide)).symm.trans o5
       refine ⟨Or.inl ⟨fun h => h z, e.trans (congrArg some ((a.out_iff ⟨rfl, rfl⟩ dhi (by omega) chi (by omega) l (fun x l r => in_ x (.inl ⟨l, r⟩)) (fun x l r => in_ x (.inr (.inr ⟨l, r⟩)))).1 o1).symm),
           q.why.resolve_left fun h => by rw [vw_bad, o2, f0] at h; exact absurd h (by decide)⟩,
-        fun _ => ⟨?_, (w 1 (by decide)).trans v1, (w 2 (by decide)).trans v2⟩⟩
+        fun _ => ⟨?_, (w 1 (by decide)).trans v1, (w 2 (by decide)).trans v2, l⟩⟩
       have := (w 0 (by decide)).trans v0; simpa using this
     · exact ⟨Or.inr ⟨ne o1, o2⟩, fun h => absurd h (ne o1)⟩
   · have nx : ¬ (x.1.toNat ≤ y.toNat ∧ y.toNat < x.1.toNat + x.2) := by

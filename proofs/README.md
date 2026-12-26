@@ -61,6 +61,17 @@ they are given: not one byte past a buffer.
   and its table, and writes nothing but the counts, its scratch buffer and its frame.
 - **The functions that pack the table of a search**: `packBitsSSE2` and `packBitsAVX2` for amd64 and `packBitsNEON` for arm64. They turn a table with a byte for each entry, 0 or 255, into
   one with a bit for each.
+- **Go code that calls some of these**, by way of a model of it in Lean that [go2lean](https://github.com/kitproj/go2lean) writes. The contract of each function is in the
+  comment that starts with `//lean:`.
+  - The statements of `buildSearchTable` that make the table of a search without a prefix, and what they call: they give `packBits` what that assumes, and `load64` and `store8`, which do not check their index, stay inside
+    their slices.
+  - `dictPhraseDir`: a phrase book that it accepts is one that the assembly takes, as `Phrases` says, and has no entry 65535.
+  - `newPhraseSlots`: the table in which the encoders look for an entry has as many elements as they index.
+  - `dictBBits`, and the statements of `insert`, `dictMaster`, `dictPrepare` and `dictBContent` that fill the hash tables of a dictionary for the assembly encoders: each entry of a hash table that a plain encoder gets for a dictionary is 0 or a position before the block, or in the content if it
+    is the dictionary's own. Such a table has 2^8 to 2^16 entries.
+  - `run`, `runChecked` and `runEnt`, which run the operations of a chunk of a SIMD block, and `head`, `split` and `advance`, which find positions in its streams: if the counts of the chunk are right, they give the
+    loops what these assume of the streams, the literals and the room in `dst`, and Go never panics.
+  - The statements of `ops`, which reads the chunks of a SIMD block: whatever the block says, the counts that it adds up are right when it calls `run` or `runEnt`. So a count that is too low can't make a loop write outside `dst`.
 
 How well an encoder compresses is not proved: one that always gives up would satisfy the same statements.
 
@@ -72,9 +83,9 @@ test sets it to false.
 
 If a loop for SIMD blocks reports an error, nothing is said of what it leaves in `dst`, not even of a dictionary's content at the start of it. The decoders of plain blocks keep that. We found no Go code that uses either after an error.
 
-The Go code around the assembly is not covered, and neither is searching, except for the functions that pack its table. The Go code reads the header of a block, and writes what the SIMD encoders leave to it.
-Before it runs the operations of a SIMD block without a dictionary it has to call the four counting functions in their order, on streams that do not change afterwards. `Counted.of`, in `Minlz/Simd/Counted.lean`, proves that the loops then have the
-counts that they assume.
+Most of the Go code around the assembly is not covered, and of searching, only the functions that make and pack its table are. The Go code reads the header of a block, and writes what the SIMD encoders leave to it.
+Before it runs the operations of a SIMD block without a dictionary it has to call the four counting functions in their order, on streams that do not change afterwards. `opsCopy.correct` proves the order, and `Counted.of`, in
+`Minlz/Simd/Counted.lean`, that the loops then have the counts that they assume.
 
 For Huffman blocks, Go code reads the lengths of the codes, finds the regions of the block, and writes the steps. That these steps are the right ones
 for a block is not proved, nor that no step writes over a child that a merge still has to read (`Clear`): the output is only proved right if none does. Memory is safe in either case.
@@ -82,19 +93,19 @@ The encoder's Go code chooses the lengths of the codes and the layout, ranks and
 what `fine` asks for in `Minlz/Huffman/Jobs.lean`. That is not proved either. The largest part of it is that no rank is too large for its number of bits.
 
 For a block with a dictionary, Go code fills the table of an encoder of plain blocks, or gives it tables of the dictionary. **Memory safety rests on it**: the assembly reads its source at each position that it
-finds in a table, without checking it. The theorems assume these conditions, and nothing checks them yet. They are to be proved of the Go code later:
+finds in a table, without checking it. The theorems assume these conditions. The functions in the last column that have a contract are proved to keep them, but not that the encoders are called with what these return: Go keeps the tables in a `sync.Pool`, and makes those of a dictionary once.
 
 | Condition | Where Go sees to it |
 |---|---|
-| each entry of the table is 0 or a position before the start of the block | `dictPrepare` copies a table of the content alone, and `insert` adds the last positions of the content |
+| each entry of the table is 0 or a position before the start of the block | proved of `prepareBytes` and `masterBytes`, which are made from `dictPrepare` and `dictMaster`, for the setups `dictSetupA` and `dictSetupB`. The levels that use assembly have no other: `check.py` fails if anything but a test sets `dictSetup`, or if the text of `dictSetupFor`, which chooses, changes. `dictSetupF` keeps a table for the next block and also needs `restore` to be right, which is not proved. Only levels in Go have it |
 | the offset for the first repeat is at least 1 and at most the length of the content, or 1 without content | `ParseDict` and `NewDict` |
 | the content and the block together are no longer than the encoder takes | the methods of `Dict` in `encode_asm.go` that call the encoders, and `dictBlockFits` |
-| each entry of a table that the dictionary has is 0 or a position in the content | `dictBContent` |
-| the length of such a table is a power of two, at least 2, and both have the same | `dictBBits`, which gives at least 2^8 and at most 2^16 |
+| each entry of a table that the dictionary has is 0 or a position in the content | proved of `dictBTable`, which is made from `dictBContent` |
+| the length of such a table is a power of two, at least 2, and both have the same | proved of `dictBBits` and `dictBTable`: at least 2^8 and at most 2^16. That both tables get the same bits is not |
 
 The encoders of SIMD blocks with a dictionary's own tables assume the last two of these too. The encoders with a phrase book assume of it what `parseDictPhrases` makes: `Phrases`, in `Minlz/Phrases.lean`, which the decoders
-assume too. The table in which they look for an entry can hold anything, as they compare the entry with the source. It must have as many elements as they index:
-`keyTab` in `encode_phrase.go` sees to that. Those of SIMD blocks also assume that the phrase book has no entry 65535, which no token can name: `dictMaxEntries` is 65535, so the last number is 65534. All encoders of SIMD blocks assume that a call goes on behind the content, with no more literals stored than there
+assume too: `phrases.book` proves it of what `dictPhraseDir` accepts. The table in which they look for an entry can hold anything, as they compare the entry with the source. It must have as many elements as they index,
+which `newPhraseSlots.correct` proves of `newPhraseSlots`. That `keyTab` in `encode_phrase.go` asks it for the bits that the encoder has is not proved. Those of SIMD blocks also assume that the phrase book has no entry 65535, which no token can name: `phrases.book` proves that too. All encoders of SIMD blocks assume that a call goes on behind the content, with no more literals stored than there
 are bytes between the two, and that the buffer for literals has a byte for each byte of `src` behind the content: `reset` in `encode-simd.go` starts a block that way.
 
 Of the small functions, `emitCopyLits2` can only write offsets from 64 to 65599 with 1 to 4 literals, and `emitCopyLits3` offsets from 65536 with 1 to 3. Go's comments on them allow smaller
@@ -114,8 +125,8 @@ These conditions of the Huffman encoder's functions are Go's to check, and the t
 | `histAsm` | `n > 0`, and 65600 bytes of scratch | `histogramAVX512`, which returns before if there is nothing to count, and counts in Go code if the scratch buffer is shorter |
 | `packAVX2Asm` | `dst` is not one of the first 12 addresses of memory | no operating system puts a buffer there |
 
-`packBitsSSE2`, `packBitsAVX2` and `packBitsNEON` assume that each entry is 0 or 255, that the number of entries is a multiple of 256, or of 128 for NEON, and that `dst` has a bit for each: `buildSearchTable` in
-`search_index.go` writes nothing else, and `searchTableMinLog2` is 8.
+`packBitsSSE2`, `packBitsAVX2` and `packBitsNEON` assume that each entry is 0 or 255, that the number of entries is a multiple of 256, or of 128 for NEON, and that `dst` has a bit for each. That is proved of the statements in `buildSearchTable`, in `search_index.go`, that call them, if the rest of that function has
+done what the contract of `buildThroughBytes` asks for: the configuration is valid, and the two tables have the right lengths.
 
 ## What to trust
 
@@ -135,7 +146,7 @@ fails if a theorem states something else. It does not notice if a definition in 
   that `Given` in `Minlz/Encode/Abi.lean` describes. The SIMD
   loops that do not check the room may read 8 bytes past what they use of each stream, or 64 past the literals, and their output ends at least 64 bytes
   before the end of `dst`; `Sound` says what the Go code has checked before them, and that the numbers it checks are the ones that
-  `Counts` describes is not proved. The loops that check it are given slices, may read up to the capacity of each, and assume that all of that is apart from `dst`: Go first
+  `Counts` describes is proved of `ops`. The loops that check it are given slices, may read up to the capacity of each, and assume that all of that is apart from `dst`: Go first
   cuts the capacity of a block to its length. They also assume that the record's counts are right if it says
   that all four streams are counted, and that Go has set the first byte of a block to 0 if its literals are differences. All loops for AVX-512 read 4 bytes of the repeat offset, and
   assume that it is less than 2^32: Go gives them an offset of the block, less than 2^25, or that of a dictionary, at most 128 KB. The older ones and those for blocks with a phrase book also get the length of the raw bits,
@@ -152,6 +163,22 @@ fails if a theorem states something else. It does not notice if a definition in 
   fault or are not aligned, and `PMOVMSKB` with a Ryzen 5 5600X. Also ours are
   the rules for jumps (`VRun`, in `Minlz/Link.lean`). `cpu`, in each `Cpu.lean`, puts them together. Their model of `TZCNT` is for a processor with BMI1. An older one runs it as `BSF`, which gives the same result for
   any number but 0, and the proofs show that the operand is never 0. What the two do to the flags differs, and no proof uses it.
+- For the Go code, go2lean: that its model does what Go does. `check.py` fetches it at the commit that it names, and lists what Lean takes as given in `check/Statements.lean`, after the word `given`: the contracts of `load64` and
+  `store8`, which are one line of Go each with `unsafe`, and of `packBits`. That one is proved in `Minlz/Go/Trusted.lean`, from the theorems about its assembly and `packBits.IsAsm`, which says that a call in Go is a run of that code.
+  Nothing checks `IsAsm`. The contracts of `simdCountTok` to `simdCountEsc`, `simdRunChunk`, `simdExec`, `simdExecFlat` and `simdEntAsm`, which choose or stand for an assembly function, are proved in the same way, in
+  `CountCalls.lean`, `RunCalls.lean`, `ExecCalls.lean` and `EntCalls.lean` of `Minlz/Go/Simd`. Trusted there are the `IsAsm` of each, and how Go keeps things in memory: `Rec`, in `Kept.lean`, for a chunk, `Four` for `st`, and `Shelf` for a phrase book.
+  These proofs are for streams, an output and a content of up to 2^40 bytes each, and up to 2^41 bytes of literals. What go2lean assumes has no such limits. On a processor without the instructions, `simdExec` and `simdExecFlat` run Go code instead, which
+  is not covered. The other contracts that are marked `//lean:trusted` are not proved: we only read them next to the code. They are those of
+  some Go code with bounds checks, whose contracts say what it returns: `simdTokStats` and the three like it, `simdExecExact` and `simdExecEnt`. `words` proves that the counts in these contracts are the positions
+  that `Minlz/Spec/SimdDict.lean` has.
+  Where one of them says that an argument stays as it is, its model already has no write to it, so that part of the contract says nothing. Which bytes the assembly writes is in its own theorems.
+  `opsCopy`, in `contract_lean.go`, has the statements of `ops` with the streams, the hash and the buffer for literals replaced: `check.py` makes it from `ops` by a list of substitutions, in `check/gocopy.py`, and fails if it differs. That these keep the
+  meaning rests on four things: each stream is written to an array of its own, nothing writes the block or the dictionary while the chunks run, `dst` shares memory with neither, and the hash only reads.
+  **No proof would notice if a change to Go broke one of these**, because the copies would stay the same. These can only be checked by reading: the functions that the copies stand for, those marked `//lean:trusted`, all that use a `simdDecoder` or the tables that a
+  dictionary keeps, and the types behind them. `check/pins.txt` has a hash of each one's text, and `check.py` fails if one changes or a new one appears. `check/pins.py` says what to look for before new hashes are written. The functions in other packages that these call, such as
+  `pivco.Decoder.Decode`, have no hash.
+  In the same way `insertBytes`, `size`, `masterBytes`, `prepareBytes` and `dictBTable` are made from `insert`, `alloc`, `dictMaster`, `dictPrepare` and `dictBContent` in `encode.go`. The comment on `insertBytes` says what was changed and why it means the same.
+  `buildThroughBytes` is not a function that runs: it has the same statements as a part of `buildSearchTable`, where a call would cost time, and `check.py` compares the two as text. The words in the contracts are in `contract_lean.go`. There is a model of the files that Linux builds for amd64 and one for arm64, and the proofs hold for both. What the tag `noasm` or another architecture has in their place is not covered.
 - That the proved listing is the assembly: `check/`, which compares it with the machine code that Go links. Go puts code before `histAsm` and the plain encoders with a phrase book that has the runtime
   make the stack larger if the frame has no room. `check/` compares that too, but what the runtime does then is not proved. The theorems for amd64 do not say that BP is kept: Go saves it in a function with a frame, and
   `check/` fails if one without a frame uses it.
@@ -164,10 +191,10 @@ faults in Lean or in the processor.
     proofs/check/check.py
 
 needs [elan](https://github.com/leanprover/elan) (or the Lean of `lean-toolchain`), Go, and GNU binutils for x86-64 and aarch64.
-It fetches Verified Garbage's models, generates the listings from the assembly, has Lean check the proofs twice, allowing only its
-three standard axioms, in every theorem and not only in those that the statements above name, and compares the listings with the
+It fetches Verified Garbage's models and go2lean, generates the listings from the assembly and the model from the Go code, has Lean check the proofs twice, allowing only its
+three standard axioms and the contracts named above, in every theorem and not only in those that the statements above name, and compares the listings with the
 linked functions. The second time is `leanchecker`, which catches a proof that a compiler option let through. Run `check.py` once
-before opening the proofs in an editor, and again after changing the assembly: the models and the listings are not in git.
+before opening the proofs in an editor, and again after changing the assembly: the models and the listings are not in git. A change to Go code that has a contract changes the model, so the same holds for it.
 
 ## Changing the assembly
 
@@ -192,6 +219,7 @@ both architectures. What is specific to an architecture is only that its instruc
 | `Minlz/Simd/Encode` | The encoders of SIMD blocks: one proof for all levels and sizes and both architectures |
 | `Minlz/Huffman` | The Huffman decoder and encoder. What the merges, splits and packed codes are is in `Merge.lean`, `Unpack.lean`, `Part.lean` and `Pack.lean`. The run over all steps of the decoder is in `Steps.lean`, and what its steps read and write in `Merging.lean`, `Vertical.lean` and `Natural.lean`: both architectures share these, and `AMD64` and `ARM64` have the proofs about their code |
 | `Minlz/Search` | `packBits`: one proof for each of its three listings |
+| `Minlz/Go` | The Go code: `Table.lean` for the table of a search, `Book.lean` for the phrase book, `Dict` for the tables of a dictionary, `Simd` for the chunks of SIMD blocks, and `Trusted.lean` for what Go and the assembly assume of each other |
 | `Minlz/Link.lean`, `LinkBits.lean`, `Bits.lean`, `Cpu.lean` | That the small model is a true picture of a CPU: what the two architectures share |
 | `Minlz/AMD64`, `Minlz/ARM64` | The rest of that for each architecture, in `Sim.lean`, and the theorems about its functions |
 
