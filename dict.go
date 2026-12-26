@@ -342,7 +342,8 @@ func (d *Dict) WithComment(text string) (*Dict, error) {
 // Encode returns the encoded form of src, a block that may use the dictionary (SPEC_DICT.md 2).
 // The returned slice may be a sub-slice of dst if dst was large enough to hold the entire encoded block.
 // Otherwise, a newly allocated slice will be returned.
-// The dst and src must not overlap. It is valid to pass a nil dst.
+// Neither src nor the dictionary (Bytes) may overlap dst, including its spare capacity: no byte of them may be in
+// dst[:cap(dst)]. It is valid to pass a nil dst.
 //
 // The content and src must fit in a block together: at levels other than LevelUncompressed, Encode returns
 // ErrTooLarge if ContentSize()+len(src) is above MaxBlockSize. With 128 KiB of content, src can be 8 MiB less 128 KiB.
@@ -373,7 +374,8 @@ func (d *Dict) Encode(dst, src []byte, level int, opts ...EncodeOption) ([]byte,
 // The output starts either at dst[0], or after a copy of the content in dst,
 // so use the returned slice. Room in dst for the content plus the block avoids allocations, and decodes
 // large blocks faster: with less room, the content stays in place, which costs more for each copy.
-// The dst and src must not overlap. It is valid to pass a nil dst.
+// Neither src nor the dictionary (Bytes) may overlap dst, including its spare capacity: no byte of them may be in
+// dst[:cap(dst)]. It is valid to pass a nil dst.
 func (d *Dict) Decode(dst, src []byte) ([]byte, error) {
 	if d.stored == nil {
 		return nil, errDictZero

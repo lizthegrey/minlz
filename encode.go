@@ -170,7 +170,8 @@ func encodeOptions(opts []EncodeOption) (encodeOpts, error) {
 // slice of dst if dst was large enough to hold the entire encoded block.
 // Otherwise, a newly allocated slice will be returned.
 //
-// The dst and src must not overlap. It is valid to pass a nil dst.
+// src must not overlap dst, including its spare capacity: no byte of src may be in dst[:cap(dst)].
+// It is valid to pass a nil dst.
 //
 // The blocks will require the same amount of memory to decode as encoding,
 // and does not make for concurrent decoding.
@@ -274,6 +275,7 @@ func encode(dst, src []byte, level int, o encodeOpts) ([]byte, error) {
 
 // AppendEncoded will append the encoded version of src to dst.
 // If dst has MaxEncodedLen(len(src)) capacity left it will be done without allocation.
+// src must not overlap dst, including its spare capacity: no byte of src may be in dst[:cap(dst)].
 // See Encode for more information.
 func AppendEncoded(dst, src []byte, level int) ([]byte, error) {
 	wantDst := MaxEncodedLen(len(src))
