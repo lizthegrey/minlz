@@ -1282,6 +1282,14 @@ func TestDictEncodeConcurrent(t *testing.T) {
 // in the tables of a size class hashes to its slot as dictClasses says. Masters and the restore of setup F
 // hash the same way. On one P with the GC off, the pool returns the tables of the last block.
 func TestDictClassTables(t *testing.T) {
+	// The proofs take this for granted of the classes with byte arrays: shaped in contract_lean.go.
+	for c, cl := range dictClasses {
+		for i, tab := range cl.tabs {
+			if cl.kind >= dictB16 && (i == 0 || tab.bits != 0) && (tab.bits < 8 || tab.bits > 17 || tab.hash < 4 || tab.hash > 8) {
+				t.Errorf("class %d, table %d: %d bits, hash of %d bytes", c, i, tab.bits, tab.hash)
+			}
+		}
+	}
 	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
 	defer debug.SetGCPercent(debug.SetGCPercent(-1))
 	defer func(s int) { dictSetup = s }(dictSetup)

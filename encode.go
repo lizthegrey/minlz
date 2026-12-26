@@ -775,6 +775,8 @@ func (d *Dict) dictBContent(hash uint8) []uint32 {
 
 // dictBBits returns the bits of the content tables of setup B for content of n bytes:
 // a slot for each position, but at least 2^8 and at most 2^16 slots.
+//
+//lean:ensures 8 <= result && result <= 16
 func dictBBits(n int) uint8 {
 	return uint8(min(16, max(8, bits.Len(uint(max(n, 2)-1)))))
 }
@@ -1025,15 +1027,25 @@ type dictHasher struct {
 	prime    uint64
 }
 
+// newDictHasher returns the hash of hash bytes, from 4 to 8, to bits bits.
+//
+//lean:requires 4 <= hash && hash <= 8 && 8 <= bits && bits <= 17
+//lean:ensures result.shr == 64-bits
 func newDictHasher(hash, bits uint8) dictHasher {
 	primes := [...]uint64{4: 2654435761, 5: 889523592379, 6: 227718039650203, 7: 58295818150454627, 8: 0xcf1bbcdcb7a56463}
 	return dictHasher{shl: 64 - 8*hash, shr: 64 - bits, prime: primes[hash]}
 }
 
+// at is the hash of the bytes of b from p.
+//
+//lean:requires 47 <= h.shr && h.shr <= 56 && 0 <= p && p+8 <= len(b)
+//lean:ensures 0 <= result && result < hashes(h.shr)
 func (h dictHasher) at(b []byte, p int) int {
 	return h.hash(load64(b, p))
 }
 
+//lean:requires 47 <= h.shr && h.shr <= 56
+//lean:ensures 0 <= result && result < hashes(h.shr)
 func (h dictHasher) hash(u uint64) int {
 	return int(((u << (h.shl & 63)) * h.prime) >> (h.shr & 63))
 }
